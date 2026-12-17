@@ -691,16 +691,18 @@ class Worker:
         """Do not admit host commands or park before native loop readiness."""
         self._ready_execution = None
         self.execution_starting = True
-        token = self.bind_activation()
+        execution = None
+        ready = None
+        handed_off = False
         try:
-            execution = asyncio.create_task(self.session.execute(""))
-            self.execution = execution
-        finally:
-            self.activation_gate.reset(token)
-        ready = asyncio.create_task(self.runtime.wait_for(
-            lambda event: event['type'] == 'session.ready', timeout=None))
-        completed_ready = False
-        try:
+            token = self.bind_activation()
+            try:
+                execution = asyncio.create_task(self.session.execute(""))
+                self.execution = execution
+            finally:
+                self.activation_gate.reset(token)
+            ready = asyncio.create_task(self.runtime.wait_for(
+                lambda event: event['type'] == 'session.ready', timeout=None))
             await asyncio.wait((ready, execution), return_when=asyncio.FIRST_COMPLETED)
             if execution.done():
                 if execution.cancelled():
@@ -708,26 +710,34 @@ class Worker:
                 execution.result()
                 raise RuntimeError('The native execution ended before worker readiness')
             await ready
+            # All awaits are complete. Re-check execution and transfer ownership
+            # synchronously with no intervening await point.
             if execution.done():
                 if execution.cancelled():
                     raise RuntimeError('The native execution was cancelled before worker readiness')
                 execution.result()
                 raise RuntimeError('The native execution ended before worker readiness')
-            completed_ready = True
-        finally:
-            ready.cancel()
-            await asyncio.gather(ready, return_exceptions=True)
-            if not completed_ready:
-                if not execution.done():
-                    execution.cancel()
-                await asyncio.gather(execution, return_exceptions=True)
-                if self.execution is execution:
-                    self.execution = None
+            self._ready_execution = execution
             self.execution_starting = False
-        self._ready_execution = execution
-        # Startup owns failures before readiness. Once ready, ordinary execution
-        # failure reporting and shutdown belong to the existing callback.
-        execution.add_done_callback(self.executed)
+            # Startup owns failures before readiness. Once ready, ordinary execution
+            # failure reporting and shutdown belong to the existing callback.
+            execution.add_done_callback(self.executed)
+            handed_off = True
+        finally:
+            if not handed_off:
+                try:
+                    if ready is not None:
+                        if not ready.done():
+                            ready.cancel()
+                        await asyncio.gather(ready, return_exceptions=True)
+                    if execution is not None:
+                        if not execution.done():
+                            execution.cancel()
+                        await asyncio.gather(execution, return_exceptions=True)
+                        if self.execution is execution:
+                            self.execution = None
+                finally:
+                    self.execution_starting = False
 
     def executed(self, task):
         if self.remounting or self.ownership.yielding:
