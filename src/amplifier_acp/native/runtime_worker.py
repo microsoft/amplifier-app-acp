@@ -58,6 +58,8 @@ class Worker:
         from .history_hints import set_observer
         set_observer(publish)
         self.session = self.runtime = self.execution = None
+        self._ready_execution = None
+        self.execution_starting = False
         from amplifier_acp.public_message import PendingOriginals
         self.public_originals = PendingOriginals()
         self.approvals = {}
@@ -526,12 +528,16 @@ class Worker:
     async def park(self, *, activation=None):
         """Checkpoint then relinquish only a settled manager activation."""
 
+        if activation is not None and activation is not self.activation:
+            return
         # Naming may itself await an approval/bridge response. Do not hold the
         # command lock while waiting for it; admission is rechecked below.
         if self.naming and self.naming.pending and not self.naming.pending.done():
             await self.naming.pending
         async with self.command_lock:
-            if self.ownership.yielding or self.parked or self.shared_handle is None:
+            if (self.ownership.yielding or self.parked or self.shared_handle is None
+                    or self.execution_starting
+                    or (self.execution is not None and self._ready_execution is not self.execution)):
                 return
             loop = self.session.coordinator.get("orchestrator")
             if (self.approvals or self.bridges or self.operation_ids or self.operation_controls or self.runtime.queued_inputs
@@ -648,6 +654,7 @@ class Worker:
         """Replace stale mounted state after lock+stamp validation."""
 
         self.remounting = True
+        self._ready_execution = None
         try:
             if self.execution and not self.execution.done():
                 self.execution.cancel()
@@ -682,25 +689,45 @@ class Worker:
 
     async def start_execution(self):
         """Do not admit host commands or park before native loop readiness."""
+        self._ready_execution = None
+        self.execution_starting = True
         token = self.bind_activation()
         try:
-            self.execution = asyncio.create_task(self.session.execute(""))
+            execution = asyncio.create_task(self.session.execute(""))
+            self.execution = execution
         finally:
             self.activation_gate.reset(token)
         ready = asyncio.create_task(self.runtime.wait_for(
             lambda event: event['type'] == 'session.ready', timeout=None))
+        completed_ready = False
         try:
-            await asyncio.wait((ready, self.execution), return_when=asyncio.FIRST_COMPLETED)
-            if self.execution.done():
-                self.execution.result()
+            await asyncio.wait((ready, execution), return_when=asyncio.FIRST_COMPLETED)
+            if execution.done():
+                if execution.cancelled():
+                    raise RuntimeError('The native execution was cancelled before worker readiness')
+                execution.result()
                 raise RuntimeError('The native execution ended before worker readiness')
             await ready
+            if execution.done():
+                if execution.cancelled():
+                    raise RuntimeError('The native execution was cancelled before worker readiness')
+                execution.result()
+                raise RuntimeError('The native execution ended before worker readiness')
+            completed_ready = True
         finally:
             ready.cancel()
             await asyncio.gather(ready, return_exceptions=True)
+            if not completed_ready:
+                if not execution.done():
+                    execution.cancel()
+                await asyncio.gather(execution, return_exceptions=True)
+                if self.execution is execution:
+                    self.execution = None
+            self.execution_starting = False
+        self._ready_execution = execution
         # Startup owns failures before readiness. Once ready, ordinary execution
         # failure reporting and shutdown belong to the existing callback.
-        self.execution.add_done_callback(self.executed)
+        execution.add_done_callback(self.executed)
 
     def executed(self, task):
         if self.remounting or self.ownership.yielding:
@@ -775,6 +802,7 @@ class Worker:
         if op not in {"send", "retry", "steer", "resume", "control", "worker.steer", "worker.stop", "worker.message"}:
             await self._command_serial(data)
             return
+        park_activation = None
         try:
             async with self.command_lock:
                 if self.retiring:
@@ -783,6 +811,8 @@ class Worker:
                 if self.ownership.yielding:
                     from amplifier_foundation.session import SessionBusyError
                     raise SessionBusyError(self.shared_handle.owner if self.shared_handle else None)
+                if self.execution_starting or (self.execution is not None and self._ready_execution is not self.execution):
+                    raise RuntimeError("Session is not ready")
                 # A memory call can finish admission while a foreground command
                 # waits for this lock, so also cancel after acquiring it.
                 if op in {'send', 'retry', 'resume', 'worker.message', 'worker.steer', 'worker.stop'} and self.memory_task and not self.memory_task.done():
@@ -800,6 +830,10 @@ class Worker:
                 else:
                     try:
                         await self._command_serial(data)
+                        # Controls like bundle.switch may call start() and install
+                        # a new activation while holding command_lock; park that
+                        # resulting activation rather than the pre-switch one.
+                        admitted_activation = self.activation
                     finally:
                         self.activation_gate.reset(token)
             if detached_cancel:
@@ -811,10 +845,7 @@ class Worker:
                     if memory_control and self.memory_task is asyncio.current_task():
                         self.memory_task = None
             if op in {"control", "retry"}:
-                # A control-only action or duplicate retry does not wake the inbox.
-                # It must therefore schedule its own settled release for the exact
-                # activation it used, never a newer command's activation.
-                await self.park(activation=admitted_activation)
+                park_activation = admitted_activation
         except asyncio.CancelledError:
             if not memory_control:
                 raise
@@ -839,6 +870,14 @@ class Worker:
         finally:
             if memory_control and self.memory_task is asyncio.current_task():
                 self.memory_task = None
+        if park_activation is not None:
+            # A control-only action or duplicate retry does not wake the inbox.
+            # Schedule its settled release after the reply has already been sent,
+            # keeping post-reply park failures separate from command replies.
+            try:
+                await self.park(activation=park_activation)
+            except Exception as exc:
+                publish({'type': 'persistence.failed', 'error_type': type(exc).__name__})
 
     async def _command_serial(self, data):
         from amplifier_acp.native.input_provenance import reserved as input_reserved
@@ -854,7 +893,7 @@ class Worker:
                         future.set_result(data.get("result"))
                 return
             if op == "resume":
-                if not self.session or not self.execution or self.execution.done():
+                if not self.session or not self.execution or self.execution.done() or self.execution_starting or self._ready_execution is not self.execution:
                     raise RuntimeError('The session has not finished loading successfully.')
                 result = {"accepted": True}
             elif op == "approval":
