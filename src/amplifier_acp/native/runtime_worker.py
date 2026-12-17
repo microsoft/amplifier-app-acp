@@ -475,8 +475,7 @@ class Worker:
             self.input_provenance_path=self.home/'sessions'/config['id']/'input-provenance.sqlite3'
             await self.session.coordinator.mount('context',ProvenanceContext(self.session.coordinator.get('context'),self.input_provenance_path,self.public_originals))
             await self.ownership.register()
-            self.execution = asyncio.create_task(self.session.execute(""))
-            self.execution.add_done_callback(self.executed)
+            await self.start_execution()
             self.parked_history_stamp = self.history_stamp()
             self.parked_config_stamp = self.retain_mounted_settings(configuration_stamp(
                 workspace, config["id"], self.home, self.shared_store_stamp,
@@ -537,7 +536,9 @@ class Worker:
             loop = self.session.coordinator.get("orchestrator")
             if (self.approvals or self.bridges or self.operation_ids or self.operation_controls or self.runtime.queued_inputs
                     or not self.runtime.inbox.empty() or self.runtime.generation
-                    or (loop and (loop.pending or loop._active_jobs()))):
+                    or (loop and (not getattr(loop, "running", True) or loop.pending or loop._active_jobs()))):
+                return
+            if activation is not None and activation is not self.activation:
                 return
             activation = activation or self.activation
             self.activation_gate.check(activation)
@@ -679,6 +680,28 @@ class Worker:
             raise RuntimeError("The session is parked and has no active shared writer.")
         return self.activation_gate.bind(self.activation)
 
+    async def start_execution(self):
+        """Do not admit host commands or park before native loop readiness."""
+        token = self.bind_activation()
+        try:
+            self.execution = asyncio.create_task(self.session.execute(""))
+        finally:
+            self.activation_gate.reset(token)
+        ready = asyncio.create_task(self.runtime.wait_for(
+            lambda event: event['type'] == 'session.ready', timeout=None))
+        try:
+            await asyncio.wait((ready, self.execution), return_when=asyncio.FIRST_COMPLETED)
+            if self.execution.done():
+                self.execution.result()
+                raise RuntimeError('The native execution ended before worker readiness')
+            await ready
+        finally:
+            ready.cancel()
+            await asyncio.gather(ready, return_exceptions=True)
+        # Startup owns failures before readiness. Once ready, ordinary execution
+        # failure reporting and shutdown belong to the existing callback.
+        self.execution.add_done_callback(self.executed)
+
     def executed(self, task):
         if self.remounting or self.ownership.yielding:
             return
@@ -767,6 +790,7 @@ class Worker:
                 from .history_revision import guard_context_clear
                 guard_context_clear(self.home, self.session.session_id)
                 await self.acquire_for_mutation()
+                admitted_activation = self.activation
                 token = self.bind_activation()
                 detached_cancel = memory_control or naming_control or op == "control" and (data.get("operation", "").startswith(("operations.", "kernels.")))
                 if detached_cancel:
@@ -788,8 +812,9 @@ class Worker:
                         self.memory_task = None
             if op in {"control", "retry"}:
                 # A control-only action or duplicate retry does not wake the inbox.
-                # It must therefore schedule its own settled release.
-                await self.park(activation=self.activation)
+                # It must therefore schedule its own settled release for the exact
+                # activation it used, never a newer command's activation.
+                await self.park(activation=admitted_activation)
         except asyncio.CancelledError:
             if not memory_control:
                 raise
